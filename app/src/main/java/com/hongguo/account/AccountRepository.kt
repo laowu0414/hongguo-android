@@ -585,6 +585,31 @@ class AccountRepository internal constructor(
         }
     }
 
+    /**
+     * A single authentication rejection during cold restore is not enough to erase a persisted
+     * session. Older head units can briefly return a stale auth result while networking and
+     * device state settle after boot. Confirm it once before invalidating credentials.
+     *
+     * Only a second explicit requiresLogin result reaches invalidate(); transport and other
+     * failures keep the existing credential snapshot and cached account data.
+     */
+    private suspend fun restoreProfile(credentials: AccountCredentials, g: Long): CloudProfile {
+        val profile = try {
+            runInterruptible(io) { gateway.profile(credentials) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (first: Exception) {
+            if (!requiresLogin(first)) throw first
+            delay(1_500)
+            if (!current(g)) throw CancellationException("账号会话已变化")
+            runInterruptible(io) { gateway.profile(credentials) }
+        }
+        if (!validBusinessAccountId(profile.id)) {
+            throw AccountProtocolException("暂未取得有效的红果账号身份")
+        }
+        return profile
+    }
+
     private fun restoreLocked() {
         val credentials = disk.credentials ?: run {
             mutableState.value = mutableState.value.copy(sessionStatus = AccountSessionStatus.NEEDS_VERIFICATION,
@@ -598,9 +623,7 @@ class AccountRepository internal constructor(
             busy = true, waitingForNetwork = false, message = null, loginDiagnostic = null)
         refreshJob = scope.launch(io) {
             val profile = try {
-                runInterruptible(io) { gateway.profile(credentials) }.also {
-                    if (!validBusinessAccountId(it.id)) throw AccountProtocolException("暂未取得有效的红果账号身份")
-                }
+                restoreProfile(credentials, g)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 synchronized(lock) {
