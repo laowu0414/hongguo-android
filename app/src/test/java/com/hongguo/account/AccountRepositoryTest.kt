@@ -92,6 +92,7 @@ class AccountRepositoryTest {
         }
         var profileValue = CloudProfile(uid, "测试账号")
         var profileError: Exception? = null
+        var profileErrorOnce: Exception? = null
         var historyError: Exception? = null
         var favoritesError: Exception? = null
         var writeError: Exception? = null
@@ -138,7 +139,10 @@ class AccountRepositoryTest {
         override fun profile(credentials: AccountCredentials, onWebsite: (WebsiteProfile) -> Unit): CloudProfile {
             profileCredentials += credentials
             websiteValue?.let(onWebsite)
-            onProfile?.invoke(); profileError?.let { throw it }; return profileValue
+            onProfile?.invoke()
+            profileErrorOnce?.let { profileErrorOnce = null; throw it }
+            profileError?.let { throw it }
+            return profileValue
         }
         override fun history(credentials: AccountCredentials): List<CloudProgress> { historyCalls++; historyError?.let { throw it }; return historyValue }
         override fun favorites(credentials: AccountCredentials): List<CloudFavorite> {
@@ -784,15 +788,33 @@ class AccountRepositoryTest {
         assertNull(repo.state.value.loginDiagnostic)
     }
 
+    @Test fun oneTransientAuthRejectionAfterRestartDoesNotEraseSavedSession() = runTest {
+        val store = signedStore(AccountCache(history = listOf(entry), syncEnabled = true))
+        val api = Gateway().apply {
+            profileErrorOnce = AccountProtocolException("transient auth rejection", 1003, requiresLogin = true)
+        }
+        val repo = repository(store, api); runCurrent()
+        assertEquals(AccountSessionStatus.RESTORING, repo.state.value.sessionStatus)
+        assertNotNull(store.value.credentials)
+        advanceTimeBy(1_500); runCurrent()
+        assertEquals(2, api.profileCredentials.size)
+        assertEquals(AccountSessionStatus.LOGGED_IN, repo.state.value.sessionStatus)
+        assertNotNull(repo.ownerKey)
+        assertNotNull(store.value.credentials)
+        assertEquals(entry, repo.state.value.history.single())
+    }
+
     @Test fun confirmedExpiredSessionClearsCredentialsAndPendingWithoutDeletingAccountCache() = runTest {
         val queued = PendingProgress(entry, 60000, 1)
         val store = signedStore(AccountCache(history = listOf(entry), pending = mapOf(card.id to queued), syncEnabled = true))
         val api = Gateway().apply { profileError = AccountProtocolException("expired", requiresLogin = true) }
         val repo = repository(store, api); runCurrent()
+        assertFalse(repo.state.value.sessionExpired)
+        advanceTimeBy(1_500); runCurrent()
         repo.consumeMessage()
         assertTrue(repo.state.value.sessionExpired)
         repo.onNetworkAvailable(); advanceTimeBy(2_000); runCurrent()
-        assertEquals(1, api.profileCredentials.size)
+        assertEquals(2, api.profileCredentials.size)
         assertEquals(AccountSessionStatus.SIGNED_OUT, repo.state.value.sessionStatus)
         assertNull(store.value.credentials)
         assertTrue(store.value.accounts.getValue(uid).pending.isEmpty())
@@ -845,7 +867,10 @@ class AccountRepositoryTest {
         val store = signedStore().apply { failSave = true }
         val api = Gateway().apply { profileError = AccountProtocolException("expired", requiresLogin = true) }
         val repo = repository(store, api); runCurrent()
+        assertEquals(0, store.erases)
+        advanceTimeBy(1_500); runCurrent()
         assertEquals(1, store.erases)
+        assertEquals(2, api.profileCredentials.size)
         assertNull(store.value.credentials)
         assertEquals(AccountSessionStatus.SIGNED_OUT, repo.state.value.sessionStatus)
     }
