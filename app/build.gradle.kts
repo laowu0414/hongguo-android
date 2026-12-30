@@ -18,6 +18,11 @@ android {
         testInstrumentationRunner = "com.hongguo.android.HongguoTestRunner"
     }
     buildTypes {
+        debug {
+            // Keep the repair build side-by-side with the production package on the head unit.
+            applicationIdSuffix = ".test"
+            isMinifyEnabled = false
+        }
         release {
             // Only the opt-in distribution build uses the historical installation certificate.
             val distribution = providers.gradleProperty("useDistributionSigning").orNull == "true"
